@@ -324,27 +324,28 @@ function computeSignals(input) {
   return out.sort((a, b) => rank[a.level] - rank[b.level]);
 }
 
-/** Échelle EAQI (indice européen de qualité de l'air, standardisée). */
+/** Échelle EAQI (indice européen de qualité de l'air, standardisée).
+    band = index 1..6 sur l'échelle sémantique partagée (--sc-N côté CSS). */
 function eaqiInfo(aqi) {
-  if (!isNum(aqi)) return { label: '?', color: '#8892b8', frac: 0 };
+  if (!isNum(aqi)) return { label: '?', color: '#8892b8', band: 0, frac: 0 };
   const bands = [
-    [20, 'Bonne', '#41c9b8'], [40, 'Correcte', '#68c07a'], [60, 'Dégradée', '#e5c74a'],
-    [80, 'Mauvaise', '#e58a4a'], [100, 'Très mauvaise', '#d95757'], [Infinity, 'Extrême', '#a34ac1'],
+    [20, 'Bonne', '#41c9b8', 1], [40, 'Correcte', '#68c07a', 2], [60, 'Dégradée', '#e5c74a', 3],
+    [80, 'Mauvaise', '#e58a4a', 4], [100, 'Très mauvaise', '#d95757', 5], [Infinity, 'Extrême', '#a34ac1', 6],
   ];
-  for (const [max, label, color] of bands) {
-    if (aqi < max || max === Infinity) return { label, color, frac: Math.min(1, aqi / 100) };
+  for (const [max, label, color, band] of bands) {
+    if (aqi < max || max === Infinity) return { label, color, band, frac: Math.min(1, aqi / 100) };
   }
 }
 
-/** Échelle UV (standard OMS). */
+/** Échelle UV (standard OMS). band = index 2..6 sur l'échelle sémantique partagée. */
 function uvInfo(uv) {
-  if (!isNum(uv)) return { label: '?', color: '#8892b8', frac: 0 };
+  if (!isNum(uv)) return { label: '?', color: '#8892b8', band: 0, frac: 0 };
   const v = Math.round(uv);
-  if (v <= 2) return { label: 'Faibles', color: '#68c07a', frac: uv / 12 };
-  if (v <= 5) return { label: 'Modérés', color: '#e5c74a', frac: uv / 12 };
-  if (v <= 7) return { label: 'Élevés', color: '#e58a4a', frac: uv / 12 };
-  if (v <= 10) return { label: 'Très élevés', color: '#d95757', frac: uv / 12 };
-  return { label: 'Extrêmes', color: '#a34ac1', frac: Math.min(1, uv / 12) };
+  if (v <= 2) return { label: 'Faibles', color: '#68c07a', band: 2, frac: uv / 12 };
+  if (v <= 5) return { label: 'Modérés', color: '#e5c74a', band: 3, frac: uv / 12 };
+  if (v <= 7) return { label: 'Élevés', color: '#e58a4a', band: 4, frac: uv / 12 };
+  if (v <= 10) return { label: 'Très élevés', color: '#d95757', band: 5, frac: uv / 12 };
+  return { label: 'Extrêmes', color: '#a34ac1', band: 6, frac: Math.min(1, uv / 12) };
 }
 
 const POLLEN_TYPES = {
@@ -472,9 +473,10 @@ function buildMonthGrid(ym, todayIso, pastByDate, fcByDate, normals) {
       week.push(cell);
     }
     weeks.push(week);
-    // stoppe si la semaine suivante est entièrement hors mois
+    // stoppe si la semaine suivante est entièrement hors mois : si son lundi n'est
+    // plus dans le mois, toute la semaine est hors mois
     const next = new Date(start.getTime() + (w + 1) * 7 * 86400000);
-    if (next.getUTCMonth() !== m - 1 && next.getUTCDate() > 1) break;
+    if (next.getUTCMonth() !== m - 1) break;
   }
   return weeks;
 }
@@ -507,13 +509,13 @@ function trendStats(archive) {
   const all = { tmax: [], tmin: [], precip: [], wind: [] };
   for (let i = 0; i < t.length; i++) {
     const ym = t[i].slice(0, 7);
-    if (!byMonth.has(ym)) byMonth.set(ym, { tmaxS: 0, tmaxN: 0, tminS: 0, tminN: 0, p: 0, windS: 0, windN: 0 });
+    if (!byMonth.has(ym)) byMonth.set(ym, { tmaxS: 0, tmaxN: 0, tminS: 0, tminN: 0, p: 0, pN: 0, windS: 0, windN: 0 });
     const a = byMonth.get(ym);
     const tmax = archive.temperature_2m_max[i], tmin = archive.temperature_2m_min[i];
     const p = archive.precipitation_sum[i], w = archive.wind_speed_10m_max[i];
     if (isNum(tmax)) { a.tmaxS += tmax; a.tmaxN++; all.tmax.push(tmax); }
     if (isNum(tmin)) { a.tminS += tmin; a.tminN++; all.tmin.push(tmin); }
-    if (isNum(p)) { a.p += p; all.precip.push(p); }
+    if (isNum(p)) { a.p += p; a.pN++; all.precip.push(p); }
     if (isNum(w)) { a.windS += w; a.windN++; all.wind.push(w); }
   }
   let hottest = null, coldest = null, wettest = null, windiest = null;
@@ -521,9 +523,11 @@ function trendStats(archive) {
     const meanMax = a.tmaxN ? a.tmaxS / a.tmaxN : null;
     const meanMin = a.tminN ? a.tminS / a.tminN : null;
     const meanWind = a.windN ? a.windS / a.windN : null;
+    // pluie : en mm/jour pour ne pas pénaliser les mois partiels en début/fin d'archive
+    const rainRate = a.pN >= 10 ? a.p / a.pN : null;
     if (meanMax !== null && (!hottest || meanMax > hottest.v)) hottest = { ym, v: meanMax };
     if (meanMin !== null && (!coldest || meanMin < coldest.v)) coldest = { ym, v: meanMin };
-    if (!wettest || a.p > wettest.v) wettest = { ym, v: a.p };
+    if (rainRate !== null && (!wettest || rainRate > wettest.v)) wettest = { ym, v: rainRate };
     if (meanWind !== null && (!windiest || meanWind > windiest.v)) windiest = { ym, v: meanWind };
   }
   const monthName = e => e ? MONTHS_FR[Number(e.ym.slice(5, 7)) - 1] : '?';

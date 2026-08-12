@@ -291,6 +291,13 @@ check('beaufort 0.5 = calme', beaufort(0.5).force === 0);
   const sum = monthSummary(weeks);
   check('résumé mois : 2 jours comptés', sum.n === 2 && sum.sunny === 2 && sum.rainy === 0);
 }
+{ // pas de semaine fantôme quand le mois finit un dimanche
+  const empty = new Map();
+  const may = buildMonthGrid('2026-05', '2026-05-15', empty, empty, empty); // 31 mai = dimanche
+  check('grille mai 2026 : 5 semaines, pas de fantôme', may.length === 5 && may[4].some(c => c.inMonth));
+  const feb = buildMonthGrid('2027-02', '2027-02-15', empty, empty, empty); // février 28 j commençant lundi
+  check('grille février 2027 : 4 semaines exactes', feb.length === 4 && feb[3][6].iso === '2027-02-28');
+}
 
 /* ---- tendances ---- */
 {
@@ -310,6 +317,19 @@ check('beaufort 0.5 = calme', beaufort(0.5).force === 0);
   check('tendances : mois le plus chaud', ts.hottestMonth === 'juillet');
   check('tendances : mois le plus froid', ts.coldestMonth === 'janvier');
   check('tendances : mois le plus humide', ts.wettestMonth === 'avril');
+  { // le mois partiel très pluvieux gagne en mm/jour face à un mois complet moyen
+    const days2 = [];
+    for (let i = 1; i <= 30; i++) days2.push([`2026-03-${String(i).padStart(2, '0')}`, 15, 5, 2, 15]); // 60 mm en 30 j
+    for (let i = 1; i <= 12; i++) days2.push([`2026-08-${String(i).padStart(2, '0')}`, 30, 18, 5, 10]); // 60 mm en 12 j
+    const arch2 = {
+      time: days2.map(d => d[0]),
+      temperature_2m_max: days2.map(d => d[1]),
+      temperature_2m_min: days2.map(d => d[2]),
+      precipitation_sum: days2.map(d => d[3]),
+      wind_speed_10m_max: days2.map(d => d[4]),
+    };
+    check('tendances : humide normalisé en mm/jour', trendStats(arch2).wettestMonth === 'août');
+  }
   check('tendances : mois le plus venteux', ts.windiestMonth === 'janvier');
   check('tendances : stats tmax', ts.tmax.max === 34 && close(ts.tmax.mean, 20));
 }

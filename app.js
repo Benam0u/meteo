@@ -61,12 +61,16 @@ function relDayLabel(iso, todayIso) {
   if (diff === 1) return 'demain';
   return dayName(iso, { weekday: 'long' });
 }
+/** Heure locale DU LIEU, maintenant. Toujours depuis Date.now() + décalage du lieu
+    (jamais current.time, qui est l'heure de la dernière récupération : faux sur un cache). */
 function nowIsoLocal() {
-  const cur = state.data && state.data.env && state.data.env.current;
-  if (cur && cur.time) return cur.time;
-  const fc = state.data && state.data.fc;
-  if (fc && isNum(fc.utc_offset_seconds)) return new Date(Date.now() + fc.utc_offset_seconds * 1000).toISOString().slice(0, 16);
-  return new Date().toISOString().slice(0, 16);
+  let off = null;
+  if (state.data) {
+    if (state.data.env && isNum(state.data.env.utc_offset_seconds)) off = state.data.env.utc_offset_seconds;
+    else if (state.data.fc && isNum(state.data.fc.utc_offset_seconds)) off = state.data.fc.utc_offset_seconds;
+  }
+  if (off === null) off = -new Date().getTimezoneOffset() * 60; // repli : fuseau du navigateur
+  return new Date(Date.now() + off * 1000).toISOString().slice(0, 16);
 }
 
 /* ---------- persistance ---------- */
@@ -76,7 +80,27 @@ function lsGet(key, fallback) {
   catch { return fallback; }
 }
 function lsSet(key, value) {
-  try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* quota / privé */ }
+  try { localStorage.setItem(key, JSON.stringify(value)); }
+  catch {
+    purgeStorage(); // quota atteint : purge puis une seconde tentative
+    try { localStorage.setItem(key, JSON.stringify(value)); } catch { /* stockage indisponible */ }
+  }
+}
+/** Purge les caches d'anciennes versions et des lieux sortis des récents. */
+function purgeStorage() {
+  try {
+    const keep = new Set(lsGet('meteo:recents', []).map(llKey));
+    if (state.place) keep.add(llKey(state.place));
+    const doomed = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith('meteo:')) continue;
+      const m = k.match(/^meteo:(data|hist|norm):(v\d+):(.+)$/);
+      if (!m) { if (/^meteo:(data|hist|norm):/.test(k)) doomed.push(k); continue; } // clés v1 sans version
+      if (m[2] !== 'v2' || !keep.has(m[3])) doomed.push(k);
+    }
+    doomed.forEach(k => localStorage.removeItem(k));
+  } catch { /* stockage indisponible */ }
 }
 function llKey(p) { return `${p.lat.toFixed(3)},${p.lon.toFixed(3)}`; }
 // v2 : à incrémenter à chaque changement de forme des données en cache
@@ -110,7 +134,7 @@ function urls(p) {
     aq: `https://air-quality-api.open-meteo.com/v1/air-quality?${ll}`
       + `&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide`
       + `&hourly=european_aqi,alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen`
-      + `&forecast_days=2&timezone=auto`,
+      + `&forecast_days=3&timezone=auto`, // 3 j : la fenêtre 48 h peut mordre sur J+2 le soir
   };
 }
 function archiveUrls(p, todayIso) {
@@ -143,8 +167,17 @@ let loadSeq = 0; // jeton de génération : seul le dernier loadPlace a le droit
 async function loadPlace(place, { force = false } = {}) {
   if (!place || !isNum(place.lat) || !isNum(place.lon)) place = DEFAULT_PLACE;
   const seq = ++loadSeq;
+  const placeChanged = !state.place || llKey(state.place) !== llKey(place);
   state.place = place;
   state.view.calYM = null; // recadre le calendrier sur le mois courant
+  if (placeChanged) {
+    // JAMAIS de données d'une autre ville sous le nouveau nom : on vide tout,
+    // les sections retombent sur leurs états « chargement/indisponible »
+    state.data = null;
+    state.archive = null;
+    state.errors = {};
+    renderAll();
+  }
   lsSet('meteo:last-place', place);
   pushRecent(place);
   renderRecents();
@@ -165,7 +198,8 @@ async function loadPlace(place, { force = false } = {}) {
   const [fc, env, ens, aq] = await Promise.allSettled([fetchJson(u.fc), fetchJson(u.env), fetchJson(u.ens), fetchJson(u.aq)]);
   if (seq !== loadSeq) return; // un autre lieu a été demandé entre-temps
 
-  state.errors = {};
+  // ne pas écraser l'erreur archive posée par loadArchive (qui court en parallèle)
+  state.errors = state.errors.archive ? { archive: state.errors.archive } : {};
   const data = { fetchedAt: Date.now() };
   const keep = (name, res) => { if (res.status === 'fulfilled') data[name] = res.value; else state.errors[name] = res.reason.message; };
   keep('fc', fc); keep('env', env); keep('ens', ens); keep('aq', aq);
@@ -260,8 +294,11 @@ function setStatus(extra) {
   if (!state.place) return;
   line.append(placeLabel(state.place));
   if (state.data && state.data.fetchedAt) {
-    const t = new Date(state.data.fetchedAt).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
-    line.append(` · actualisé à ${t}`);
+    const dt = new Date(state.data.fetchedAt);
+    const t = dt.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+    // si les données datent d'un autre jour, le dire clairement
+    const sameDay = dt.toDateString() === new Date().toDateString();
+    line.append(sameDay ? ` · actualisé à ${t}` : ` · ⚠ données du ${dt.toLocaleDateString('fr-FR', { day: 'numeric', month: 'short' })} ${t}`);
   }
   if (extra) line.append(` · ${extra}`);
   if (CTX && CTX.note) line.append(' · ', el('span', { class: 'muted', text: CTX.note }));
@@ -271,20 +308,11 @@ function setStatus(extra) {
   }
 }
 
-function renderSignals() {
-  const box = $('#signals');
-  box.replaceChildren();
-  if (!state.data || !state.data.fc) return;
-  const d0 = computeDayConsensus(0);
-  const pts = hourlyWindow().points;
-  const now = nowIsoLocal();
-  const todayIso = now.slice(0, 10);
-  // pluie 24 h et orage 48 h depuis le consensus horaire
-  let rain24 = null;
-  const p24 = pts.slice(0, 24).map(p => p.precip).filter(isNum);
-  if (p24.length) rain24 = p24.reduce((a, b) => a + b, 0);
+/** Orage le plus « vu » sur la fenêtre (même sélection pour hero et signaux). */
+function pickStorm(points, hours = 48) {
+  const todayIso = nowIsoLocal().slice(0, 10);
   let storm = null;
-  for (const p of pts) {
+  for (const p of points.slice(0, hours)) {
     if (!p.stormModels.length) continue;
     if (!storm || p.stormModels.length > storm.n) {
       storm = {
@@ -293,6 +321,21 @@ function renderSignals() {
       };
     }
   }
+  return storm;
+}
+
+function renderSignals() {
+  const box = $('#signals');
+  box.replaceChildren();
+  if (!state.data || !state.data.fc) return;
+  const d0 = computeDayConsensus(0);
+  const pts = hourlyWindow().points;
+  const now = nowIsoLocal();
+  // pluie 24 h et orage 48 h depuis le consensus horaire
+  let rain24 = null;
+  const p24 = pts.slice(0, 24).map(p => p.precip).filter(isNum);
+  if (p24.length) rain24 = p24.reduce((a, b) => a + b, 0);
+  const storm = pickStorm(pts, 48);
   const envH = state.data.env && state.data.env.hourly;
   let gustMax = null;
   if (envH && envH.wind_gusts_10m) {
@@ -358,13 +401,7 @@ function renderHero() {
   const info = wmoInfo(cur.weather_code);
   const d0 = computeDayConsensus(0);
   const pts = hourlyWindow().points;
-  const todayIso = nowIsoLocal().slice(0, 10);
-  let storm = null;
-  for (const p of pts.slice(0, 24)) {
-    if (p.stormModels.length && !storm) {
-      storm = { n: p.stormModels.length, total: p.nModels, when: momentLabel(parseInt(p.time.slice(11, 13), 10)) + (p.time.slice(0, 10) === todayIso ? '' : ' demain') };
-    }
-  }
+  const storm = pickStorm(pts, 24); // même sélection que le bandeau signaux (cohérence)
   const aqCur = state.data.aq && state.data.aq.current;
   const aqInfo = aqCur ? eaqiInfo(aqCur.european_aqi) : null;
   const vis = visibilityInfo(cur.visibility);
@@ -384,7 +421,7 @@ function renderHero() {
     val.append(v);
     metrics.append(el('div', { class: 'metric' }, el('div', { class: 'k', text: k }), val));
   };
-  if (aqInfo) metric('Qualité de l’air', `${Math.round(aqCur.european_aqi)} ${aqInfo.label}`, aqInfo.color);
+  if (aqInfo) metric('Qualité de l’air', `${Math.round(aqCur.european_aqi)} ${aqInfo.label}`, `var(--sc-${aqInfo.band || 1})`);
   metric('Vent', `${fmt(cur.wind_speed_10m, 0, ' km/h')} ${windCardinal(cur.wind_direction_10m)}`);
   metric('Humidité', fmt(cur.relative_humidity_2m, 0, ' %'));
   if (vis) metric('Visibilité', `${vis.km.toFixed(0)} km`);
@@ -451,7 +488,8 @@ function flashWeekCard(d) {
 /* ---------- 48 h : fenêtre + variables ---------- */
 
 function hourlyWindow() {
-  const fc = state.data.fc;
+  const fc = state.data && state.data.fc;
+  if (!fc || !fc.hourly) return { points: [], curTime: nowIsoLocal() }; // fc en panne : les sections dégradent
   const { times, perModel } = extractHourly(fc.hourly);
   let start = 0;
   const curTime = nowIsoLocal();
@@ -510,7 +548,12 @@ function renderHourlyPills() {
   box.replaceChildren(...HOURLY_VARS_UI.map(v =>
     el('button', {
       type: 'button', 'aria-pressed': String(state.view.hourlyVar === v.key), text: v.label,
-      onclick: () => { state.view.hourlyVar = v.key; renderHourly(); },
+      onclick: () => {
+        state.view.hourlyVar = v.key;
+        renderHourly();
+        const b = $('#hourly-pills button[aria-pressed="true"]');
+        if (b) b.focus(); // le re-rendu détruit le bouton focalisé
+      },
     })));
 }
 
@@ -600,7 +643,7 @@ function renderHourly() {
       const wg = serie.gusts.map((g, i) => ({ i, g })).filter(o => isNum(o.g));
       if (wg.length > 1) svg.append(svgEl('polyline', {
         points: wg.map(o => `${x(o.i)},${yV(o.g)}`).join(' '),
-        fill: 'none', stroke: vd.color, 'stroke-width': 1, opacity: '0.5',
+        fill: 'none', stroke: vd.color, 'stroke-width': 1, opacity: '0.6',
       }));
     }
     const withV = serie.values.map((v, i) => ({ i, v })).filter(o => isNum(o.v));
@@ -729,12 +772,18 @@ function renderHourly() {
       el('span', { class: 'key' }, el('i', { class: 'bar' }), 'pluie (mm/h, consensus)'),
       el('span', { class: 'key' }, el('i', { class: 'wash' }), 'proba ≥ 40 %'),
     );
+  } else if (vd.key === 'wind') {
+    legend.append(
+      el('span', { class: 'key' }, el('i', { class: 'line' }), 'vent (consensus 4 modèles)'),
+      el('span', { class: 'key' }, el('i', { class: 'line', style: 'height:1px;opacity:.6' }), 'rafales (meilleur modèle)'),
+    );
   } else {
     legend.append(el('span', { class: 'key', text: `${vd.label} : série du meilleur modèle disponible` }));
   }
   legend.append(el('span', { class: 'key', text: '⚡ orage vu par ≥ 1 modèle' }));
 
-  body.append(legend, wrap, hourlyTable(points));
+  const gustsAll = alignSeries(state.data.env && state.data.env.hourly, 'wind_gusts_10m', points);
+  body.append(legend, wrap, hourlyTable(points, gustsAll));
   if (nowIdx > 3) scroll.scrollLeft = x(nowIdx) - 90;
 }
 
@@ -776,17 +825,18 @@ function nightRects(points, x, top, height) {
   };
   return rects.map(([a, b]) => svgEl('rect', {
     x: toX(a), y: top, width: Math.max(0, toX(b) - toX(a)), height,
-    fill: '#000', opacity: '0.16',
+    fill: '#000', class: 'night', // opacité par thème dans style.css
   }));
 }
 
-function hourlyTable(points) {
+function hourlyTable(points, gusts) {
   const det = el('details', { class: 'tablev' }, el('summary', { text: 'Voir en tableau' }));
   const tbl = el('table');
   tbl.append(el('tr', {},
     el('th', { text: 'Heure' }), el('th', { text: 'T° cons.' }), el('th', { text: 'T° min-max' }),
-    el('th', { text: 'Pluie' }), el('th', { text: 'Proba' }), el('th', { text: 'Vent' }), el('th', { text: 'Orage' })));
-  for (const p of points) {
+    el('th', { text: 'Pluie' }), el('th', { text: 'Proba' }), el('th', { text: 'Vent' }),
+    el('th', { text: 'Rafales' }), el('th', { text: 'Orage' })));
+  points.forEach((p, i) => {
     tbl.append(el('tr', {},
       el('td', { text: `${dayName(p.time.slice(0, 10), { weekday: 'short' })} ${p.time.slice(11, 16)}` }),
       el('td', { text: fmt(p.t, 1, '°') }),
@@ -794,9 +844,10 @@ function hourlyTable(points) {
       el('td', { text: fmt(p.precip, 1, ' mm') }),
       el('td', { text: fmt(p.prob, 0, ' %') }),
       el('td', { text: fmt(p.wind, 0, ' km/h') }),
+      el('td', { text: gusts && isNum(gusts[i]) ? fmt(gusts[i], 0, ' km/h') : '–' }),
       el('td', { text: p.stormModels.length ? `${p.stormModels.length}/${p.nModels}` : '–' }),
     ));
-  }
+  });
   det.append(el('div', { class: 'table-scroll' }, tbl));
   return det;
 }
@@ -961,10 +1012,10 @@ function renderTiles() {
     const uvNow = cur.uv_index;
     const info = uvInfo(isNum(uvNow) ? uvNow : uvMax);
     const segs = [
-      { to: 2 / 12, color: '#68c07a' }, { to: 5 / 12, color: '#e5c74a' }, { to: 7 / 12, color: '#e58a4a' },
-      { to: 10 / 12, color: '#d95757' }, { to: 1, color: '#a34ac1' },
+      { to: 2 / 12, color: 'var(--sc-2)' }, { to: 5 / 12, color: 'var(--sc-3)' }, { to: 7 / 12, color: 'var(--sc-4)' },
+      { to: 10 / 12, color: 'var(--sc-5)' }, { to: 1, color: 'var(--sc-6)' },
     ];
-    box.append(tile('UV', gaugeArc(info.frac, info.color, segs),
+    box.append(tile('UV', gaugeArc(info.frac, `var(--sc-${info.band || 2})`, segs),
       [`${fmt(uvNow, 0)}`], info.label,
       uvMax !== null ? `Maximum ${Math.round(uvMax)} aujourd'hui. Échelle OMS (0-11+).` : 'Échelle OMS (0-11+).'));
   }
@@ -974,15 +1025,17 @@ function renderTiles() {
     if (aq && isNum(aq.european_aqi)) {
       const info = eaqiInfo(aq.european_aqi);
       const segs = [
-        { to: 0.2, color: '#41c9b8' }, { to: 0.4, color: '#68c07a' }, { to: 0.6, color: '#e5c74a' },
-        { to: 0.8, color: '#e58a4a' }, { to: 1, color: '#d95757' },
+        { to: 0.2, color: 'var(--sc-1)' }, { to: 0.4, color: 'var(--sc-2)' }, { to: 0.6, color: 'var(--sc-3)' },
+        { to: 0.8, color: 'var(--sc-4)' }, { to: 1, color: 'var(--sc-5)' },
       ];
-      const ratios = [['O₃', aq.ozone / 120], ['PM2.5', aq.pm2_5 / 25], ['PM10', aq.pm10 / 50], ['NO₂', aq.nitrogen_dioxide / 40]]
+      // sous-indices approchés : tous normalisés sur le plafond de la MÊME bande EAQI
+      // (bande 3 « dégradée » : O₃ 130, PM2.5 25, PM10 50, NO₂ 120 µg/m³)
+      const ratios = [['O₃', aq.ozone / 130], ['PM2.5', aq.pm2_5 / 25], ['PM10', aq.pm10 / 50], ['NO₂', aq.nitrogen_dioxide / 120]]
         .filter(([, r]) => isNum(r));
       const dom = ratios.length ? ratios.reduce((a, b) => b[1] > a[1] ? b : a)[0] : null;
-      box.append(tile('Qualité de l’air', gaugeArc(info.frac, info.color, segs),
+      box.append(tile('Qualité de l’air', gaugeArc(info.frac, `var(--sc-${info.band || 1})`, segs),
         [`${Math.round(aq.european_aqi)}`], info.label,
-        `Indice européen EAQI${dom ? ` · polluant dominant : ${dom}` : ''}.`));
+        `Indice européen EAQI${dom ? ` · polluant dominant (approché) : ${dom}` : ''}.`));
     } else {
       box.append(tile('Qualité de l’air', null, null, null, 'Indisponible pour ce lieu.'));
     }
@@ -998,7 +1051,7 @@ function renderTiles() {
       pol = pollenInfo(values);
     }
     if (pol) {
-      box.append(tile('Pollen', gaugeArc(pol.index / 100, pol.index < 20 ? '#68c07a' : pol.index < 50 ? '#e5c74a' : '#e58a4a'),
+      box.append(tile('Pollen', gaugeArc(pol.index / 100, pol.index < 20 ? 'var(--sc-2)' : pol.index < 50 ? 'var(--sc-3)' : 'var(--sc-4)'),
         [`${pol.index}`], pol.label, `Allergène principal : ${pol.dominant} (${pol.raw.toFixed(1)} grains/m³). Échelle indicative.`));
     } else {
       box.append(tile('Pollen', null, null, null, 'Indisponible pour ce lieu (couverture Europe).'));
@@ -1018,8 +1071,9 @@ function renderTiles() {
   /* Pression */
   {
     const press = env24('pressure_msl');
-    const delta3h = envH && envH.pressure_msl && iEnv >= 3 ? envH.pressure_msl[iEnv] - envH.pressure_msl[iEnv - 3]
-      : (press.length > 3 && isNum(press[3]) && isNum(press[0]) ? press[3] - press[0] : null);
+    // tendance = 3 h PASSÉES uniquement (convention barométrique) ; avant 3 h du matin
+    // l'historique manque dans la réponse -> pas de tendance plutôt qu'un delta futur
+    const delta3h = envH && envH.pressure_msl && iEnv >= 3 ? envH.pressure_msl[iEnv] - envH.pressure_msl[iEnv - 3] : null;
     const trend = pressureTrendInfo(delta3h);
     box.append(tile('Pression atmosphérique', sparkline(press, 'var(--c-precip-soft)'),
       [`${fmt(cur.pressure_msl, 0)}`, el('small', { text: ' hPa' })], `${trend.arrow} ${trend.label}`,
@@ -1211,6 +1265,8 @@ function renderTrend() {
     svg2.append(svgEl('text', { x: xs(i), y: H2 - 6, 'text-anchor': 'middle', 'font-size': 10, fill: 'var(--muted)', text: dayName(d.iso, { weekday: 'short', day: 'numeric' }) }));
   });
 
+  svg1.setAttribute('style', 'width:100%;height:auto;min-width:560px');
+  svg2.setAttribute('style', 'width:100%;height:auto;min-width:560px');
   const wrap1 = el('div', { class: 'chart-wrap' });
   const wrap2 = el('div', { class: 'chart-wrap' });
   attachDayTooltip(wrap1, svg1, days, xs, W, d => [
@@ -1222,7 +1278,8 @@ function renderTrend() {
     ['scénarios pluvieux', d.pWet === null ? '–' : `${Math.round(d.pWet * 100)} %`, 'var(--c-precip)'],
     ['verdict', trendVerdict(d.pWet).label, null],
   ]);
-  wrap1.append(svg1); wrap2.append(svg2);
+  wrap1.append(el('div', { class: 'chart-scroll' }, svg1));
+  wrap2.append(el('div', { class: 'chart-scroll' }, svg2));
 
   const legend = el('div', { class: 'legend' },
     el('span', { class: 'key' }, el('i', { class: 'line' }), 'Tmax médiane (51 scénarios)'),
@@ -1270,7 +1327,7 @@ function niceSteps(min, max, target) {
 function attachDayTooltip(wrap, svg, days, xs, W, rowsFn) {
   const tip = el('div', { class: 'tooltip', role: 'status' });
   wrap.append(tip);
-  svg.addEventListener('pointermove', ev => {
+  const onPoint = ev => {
     const rect = svg.getBoundingClientRect();
     const relX = (ev.clientX - rect.left) / rect.width * W;
     let best = -1, bestDist = 1e9;
@@ -1286,7 +1343,9 @@ function attachDayTooltip(wrap, svg, days, xs, W, rowsFn) {
     left = Math.min(Math.max(4, left), Math.max(4, r.width - 190));
     tip.style.left = `${left}px`;
     tip.style.top = '8px';
-  });
+  };
+  svg.addEventListener('pointermove', onPoint);
+  svg.addEventListener('pointerdown', onPoint); // au doigt : un tap fixe le tooltip
   svg.addEventListener('pointerleave', ev => { if (ev.pointerType === 'mouse') tip.style.display = 'none'; });
 }
 
@@ -1383,12 +1442,18 @@ function renderCalendar() {
         const emoji = isNum(c.code) ? wmoInfo(c.code).emoji : (rainy ? '🌧️' : '☀️');
         td.append(el('div', { class: 'cal-ic', text: emoji }));
         td.append(el('div', { class: 'cal-t' }, `${fmt(c.tmax, 0, '°')} `, el('small', { text: fmt(c.tmin, 0, '°') })));
-        td.title = `${dayName(c.iso)} · ${c.source === 'past' ? 'relevé' : 'prévision consensus'} · pluie ${fmt(c.psum, 1, ' mm')}`;
+        const info = `${dayName(c.iso)} · ${c.source === 'past' ? 'relevé' : 'prévision consensus'} · ${fmt(c.tmax, 0, '°')}/${fmt(c.tmin, 0, '°')} · pluie ${fmt(c.psum, 1, ' mm')}`;
+        td.title = info;
+        td.setAttribute('tabindex', '0');
+        td.setAttribute('aria-label', info);
       } else if (c.source === 'normals') {
         td.append(el('div', { class: 'cal-ic', text: isNum(c.wetFreq) && c.wetFreq >= 0.4 ? '🌦️' : '🌤️' }));
         td.append(el('div', { class: 'cal-t' }, `${fmt(c.tmax, 0, '°')} `, el('small', { text: fmt(c.tmin, 0, '°') })));
         td.append(el('div', { class: 'cal-nrm', text: 'normale' }));
-        td.title = `${dayName(c.iso)} · normale des 10 dernières années · pluie ${isNum(c.wetFreq) ? Math.round(c.wetFreq * 100) : '?'} % des années`;
+        const info = `${dayName(c.iso)} · normale des 10 dernières années · ${fmt(c.tmax, 0, '°')}/${fmt(c.tmin, 0, '°')} · pluie ${isNum(c.wetFreq) ? Math.round(c.wetFreq * 100) : '?'} % des années`;
+        td.title = info;
+        td.setAttribute('tabindex', '0');
+        td.setAttribute('aria-label', info);
       }
       tr.append(td);
     }
@@ -1448,7 +1513,12 @@ function renderTrends12() {
   pills.replaceChildren(...TRENDS_VARS.map(v =>
     el('button', {
       type: 'button', 'aria-pressed': String(state.view.trendsVar === v.key), text: v.label,
-      onclick: () => { state.view.trendsVar = v.key; renderTrends12(); },
+      onclick: () => {
+        state.view.trendsVar = v.key;
+        renderTrends12();
+        const b = $('#trends-pills button[aria-pressed="true"]');
+        if (b) b.focus();
+      },
     })));
   box.replaceChildren();
   tables.replaceChildren();
@@ -1565,10 +1635,14 @@ function renderTrends12() {
     el('span', { class: 'key' }, el('i', { class: 'bar' }), 'cumul quotidien (mm)'),
     el('span', { class: 'key', text: 'barres claires = prévision 16 j' }),
   );
-  else legend.append(el('span', { class: 'key' }, el('i', { class: 'line', style: 'background:var(--c-precip-soft)' }), 'rafale max quotidienne (km/h)'));
+  else legend.append(
+    el('span', { class: 'key' }, el('i', { class: 'line', style: 'background:var(--c-precip-soft)' }), 'vent max quotidien (km/h)'),
+    el('span', { class: 'key', text: 'pointillés = prévision consensus 16 j' }),
+  );
 
   const wrap = el('div', { class: 'chart-wrap' });
-  wrap.append(svg);
+  svg.setAttribute('style', 'width:100%;height:auto;min-width:900px');
+  wrap.append(el('div', { class: 'chart-scroll' }, svg));
   attachDayTooltip(wrap, svg, days, i => x(i), W, d => {
     const rows = [];
     if (vKey === 'temperature') { rows.push(['Tmax', fmt(d.tmax, 1, '°'), 'var(--c-temp-bright)'], ['Tmin', fmt(d.tmin, 1, '°'), 'var(--c-precip-soft)']); }
@@ -1602,6 +1676,35 @@ function renderTrends12() {
     t2.append(tbl2);
     tables.append(t1, t2);
   }
+
+  // équivalent accessible du survol : agrégats par mois
+  const det = el('details', { class: 'tablev' }, el('summary', { text: 'Voir en tableau (par mois)' }));
+  const tblM = el('table');
+  tblM.append(el('tr', {},
+    el('th', { text: 'Mois' }), el('th', { text: 'Tmax moy.' }), el('th', { text: 'Tmin moy.' }),
+    el('th', { text: 'Pluie (mm)' }), el('th', { text: 'Vent max moy.' })));
+  const byM = new Map();
+  hist.time.forEach((iso, i) => {
+    const ym = iso.slice(0, 7);
+    if (!byM.has(ym)) byM.set(ym, { tmax: [], tmin: [], p: 0, w: [] });
+    const a = byM.get(ym);
+    if (isNum(hist.temperature_2m_max[i])) a.tmax.push(hist.temperature_2m_max[i]);
+    if (isNum(hist.temperature_2m_min[i])) a.tmin.push(hist.temperature_2m_min[i]);
+    if (isNum(hist.precipitation_sum[i])) a.p += hist.precipitation_sum[i];
+    if (isNum(hist.wind_speed_10m_max[i])) a.w.push(hist.wind_speed_10m_max[i]);
+  });
+  const mean = xs => xs.length ? xs.reduce((s, v) => s + v, 0) / xs.length : null;
+  for (const [ym, a] of byM) {
+    tblM.append(el('tr', {},
+      el('td', { text: `${MONTHS_FR[Number(ym.slice(5, 7)) - 1]} ${ym.slice(0, 4)}` }),
+      el('td', { text: fmt(mean(a.tmax), 1, '°') }),
+      el('td', { text: fmt(mean(a.tmin), 1, '°') }),
+      el('td', { text: a.p.toFixed(0) }),
+      el('td', { text: fmt(mean(a.w), 0, ' km/h') }),
+    ));
+  }
+  det.append(el('div', { class: 'table-scroll' }, tblM));
+  box.append(det);
 }
 
 /* ---------- orchestration ---------- */
@@ -1683,5 +1786,6 @@ function setWeekMode(mode) {
 $('#cal-prev').addEventListener('click', () => shiftCalMonth(-1));
 $('#cal-next').addEventListener('click', () => shiftCalMonth(1));
 
+purgeStorage(); // vieux caches v1 + lieux sortis des récents
 renderRecents();
 loadPlace(lsGet('meteo:last-place', DEFAULT_PLACE)).catch(e => setStatus(`erreur : ${e.message}`));

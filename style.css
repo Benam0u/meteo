@@ -9,6 +9,8 @@
   --accent:#f2c53d; --accent-ink:#221c05;
   --st-good:#35c759; --st-warn:#f2c53d; --st-crit:#ff6b6b;
   --st-good-text:#4fd06e; --st-warn-text:#f2c53d; --st-crit-text:#ff8585;
+  /* échelle sémantique partagée UV / EAQI / pollen (1 = meilleur, 6 = pire) */
+  --sc-1:#41c9b8; --sc-2:#68c07a; --sc-3:#e5c74a; --sc-4:#e58a4a; --sc-5:#d95757; --sc-6:#a34ac1;
   --shadow:0 4px 18px rgba(0,0,0,.28);
   --radius:14px;
 }
@@ -23,6 +25,8 @@
     --accent:#f2c53d; --accent-ink:#221c05;
     --st-good:#0ca30c; --st-warn:#fab219; --st-crit:#d03b3b;
     --st-good-text:#077a07; --st-warn-text:#8a6100; --st-crit-text:#c23333;
+    /* mêmes bandes, assombries pour rester >= 3:1 sur surface claire */
+    --sc-1:#0e8d7d; --sc-2:#2e7d42; --sc-3:#9c7d0a; --sc-4:#b35c1e; --sc-5:#b13434; --sc-6:#7d2181;
     --shadow:0 1px 3px rgba(11,11,11,.07);
   }
 }
@@ -126,7 +130,7 @@ button{font:inherit; color:inherit}
 .dcard .rel.good{background:var(--st-good)} .dcard .rel.warn{background:var(--st-warn)} .dcard .rel.bad{background:var(--st-crit)}
 .dcard.ens{opacity:.82}
 .dcard.ens .ic{font-size:.95rem; font-weight:650; line-height:2.4}
-.dcard .pw{font-size:.72rem; color:var(--c-precip-soft)}
+.dcard .pw{font-size:.72rem; color:var(--ink-2)} /* texte en token, la goutte 💧 porte l'identité */
 
 /* ---------- pills ---------- */
 .pills{display:flex; gap:6px; flex-wrap:wrap; margin:4px 0 12px}
@@ -140,6 +144,8 @@ button{font:inherit; color:inherit}
 /* ---------- charts ---------- */
 .chart-scroll{overflow-x:auto; -webkit-overflow-scrolling:touch}
 .chart-scroll svg{display:block}
+svg .night{opacity:.35} /* sur navy, .16 était imperceptible */
+@media (prefers-color-scheme: light){ svg .night{opacity:.06} }
 .chart-wrap{position:relative}
 .legend{display:flex; flex-wrap:wrap; gap:14px; font-size:.82rem; color:var(--ink-2); margin:8px 2px}
 .legend .key{display:inline-flex; align-items:center; gap:6px}
@@ -248,15 +254,20 @@ details.tablev summary{cursor:pointer; color:var(--muted)}
   border:1px solid var(--border); border-radius:10px; background:var(--surface-2);
   padding:6px 4px 7px; text-align:center; vertical-align:top; height:76px;
 }
-#cal-grid td.out{opacity:.32}
-#cal-grid td.normals{opacity:.55}
+/* assombrir le FOND, jamais le texte (les cellules atténuées restent lisibles) */
+#cal-grid td.out{background:transparent}
+#cal-grid td.out .cal-ic{opacity:.45}
+#cal-grid td.out .cal-t, #cal-grid td.out .cal-t small, #cal-grid td.out .cal-day{color:var(--muted)}
+#cal-grid td.normals{background:color-mix(in srgb, var(--surface-2) 45%, transparent)}
+#cal-grid td.normals .cal-ic{opacity:.6}
+#cal-grid td.normals .cal-t{color:var(--ink-2)}
 #cal-grid td.today{outline:2px solid var(--accent)}
 #cal-grid td.none{background:transparent; border-style:dashed}
 .cal-day{font-size:.72rem; color:var(--muted); text-align:left; padding-left:4px}
 .cal-ic{font-size:1.25rem; line-height:1.35}
 .cal-t{font-size:.78rem; font-weight:650}
 .cal-t small{color:var(--muted); font-weight:400}
-.cal-nrm{font-size:.62rem; color:var(--muted)}
+.cal-nrm{font-size:.68rem; color:var(--muted)}
 #cal-summary{display:flex; gap:18px; align-items:center; flex-wrap:wrap; margin-top:12px}
 #cal-summary .donut{flex:0 0 auto}
 #cal-summary .facts{display:flex; gap:6px 26px; flex-wrap:wrap}
