@@ -209,6 +209,118 @@ const ee = extractEnsemble(ensJson, 'precipitation_sum');
 check('extractEnsemble nMembers', ee.nMembers === 3);
 check('extractEnsemble byDay', JSON.stringify(ee.byDay[1]) === JSON.stringify([2, 3, 0]));
 
+/* ===================== V2 ===================== */
+
+/* ---- moonPhase ---- */
+{
+  const nm = moonPhase(Date.UTC(2026, 7, 12, 12)); // nouvelle lune du 12 août 2026 (recoupé MSN)
+  check('lune 2026-08-12 = nouvelle', nm.name === 'Nouvelle lune' && nm.illum < 0.05);
+  const fm = moonPhase(Date.UTC(2000, 0, 21, 5)); // pleine lune du 21 janvier 2000
+  check('lune 2000-01-21 = pleine', fm.name === 'Pleine lune' && fm.illum > 0.95);
+  const dNextFull = (nm.nextFullMs - Date.UTC(2026, 7, 12, 12)) / 86400000;
+  check('prochaine pleine lune ~14,8 j après la nouvelle', dNextFull > 13 && dNextFull < 16.5);
+}
+
+/* ---- computeSignals ---- */
+{
+  const sig = computeSignals({ tmax: 37, gustMax: 70, rain24: 25, uvMax: 9, storm: { n: 2, total: 4, when: 'jeudi après-midi' } });
+  check('signaux : canicule crit', sig.some(s => s.level === 'crit' && s.text.includes('Chaleur extrême')));
+  check('signaux : orage 2/4 = crit', sig.some(s => s.level === 'crit' && s.text.includes('2/4')));
+  check('signaux : crit avant warn', sig[0].level === 'crit');
+  check('signaux : vent warn', sig.some(s => s.level === 'warn' && s.text.includes('rafales')));
+  const calm = computeSignals({ tmax: 25, gustMax: 20, rain24: 0, uvMax: 5, storm: null });
+  check('signaux : rien par temps calme', calm.length === 0);
+  const st1 = computeSignals({ tmax: 25, gustMax: 20, rain24: 0, uvMax: 5, storm: { n: 1, total: 4, when: null } });
+  check('signaux : orage minoritaire = warn', st1.length === 1 && st1[0].level === 'warn');
+}
+
+/* ---- échelles ---- */
+check('EAQI 44 = Dégradée', eaqiInfo(44).label === 'Dégradée');
+check('EAQI 15 = Bonne', eaqiInfo(15).label === 'Bonne');
+check('EAQI 130 = Extrême', eaqiInfo(130).label === 'Extrême');
+check('UV 6 = Élevés', uvInfo(6).label === 'Élevés');
+check('UV 1 = Faibles', uvInfo(1).label === 'Faibles');
+check('UV 11 = Extrêmes', uvInfo(11).label === 'Extrêmes');
+{
+  const p = pollenInfo({ grass_pollen: 25, mugwort_pollen: 0.1, olive_pollen: 0 });
+  check('pollen dominant graminées', p.dominant === 'Graminées' && p.index === 50 && p.label === 'Élevé');
+  check('pollen sans données -> null', pollenInfo({}) === null && pollenInfo(null) === null);
+}
+check('visibilité 44 km = Excellente', visibilityInfo(44440).label === 'Excellente');
+check('visibilité 3 km = Faible', visibilityInfo(3000).label === 'Faible');
+check('pression +2 = hausse rapide', pressureTrendInfo(2).label === 'Hausse rapide');
+check('pression -0.7 = chute lente', pressureTrendInfo(-0.7).label === 'Chute lente');
+check('pression 0 = stable', pressureTrendInfo(0).label === 'Stable');
+check('vent 0° = N', windCardinal(0) === 'N');
+check('vent 158° = SSE', windCardinal(158) === 'SSE');
+check('vent 330° = NNO', windCardinal(330) === 'NNO');
+check('beaufort 9 km/h = force 2', beaufort(9).force === 2);
+check('beaufort 0.5 = calme', beaufort(0.5).force === 0);
+
+/* ---- normales ---- */
+{
+  const normals = dayOfYearNormals({
+    time: ['2024-08-15', '2025-08-15', '2024-08-16'],
+    temperature_2m_max: [30, 34, 28],
+    temperature_2m_min: [18, 20, 17],
+    precipitation_sum: [0, 5, 0.2],
+  });
+  const n15 = normals.get('08-15');
+  check('normales : moyenne 2 ans', close(n15.tmax, 32) && close(n15.tmin, 19) && close(n15.wetFreq, 0.5));
+  check('normales : jour à 1 an', normals.get('08-16').n === 1);
+}
+
+/* ---- calendrier ---- */
+{
+  const past = new Map([['2026-08-10', { tmax: 31, tmin: 20, psum: 0, code: 1 }]]);
+  const fc = new Map([['2026-08-12', { tmax: 36, tmin: 22, psum: 0, code: 0 }]]);
+  const normals = new Map([['08-30', { tmax: 27, tmin: 17, wetFreq: 0.3 }]]);
+  const weeks = buildMonthGrid('2026-08', '2026-08-12', past, fc, normals);
+  check('grille : commence lundi 27 juillet', weeks[0][0].iso === '2026-07-27' && weeks[0][0].inMonth === false);
+  check('grille : 1er août en samedi', weeks[0][5].iso === '2026-08-01' && weeks[0][5].inMonth === true);
+  const all = weeks.flat();
+  const d10 = all.find(c => c.iso === '2026-08-10');
+  const d12 = all.find(c => c.iso === '2026-08-12');
+  const d30 = all.find(c => c.iso === '2026-08-30');
+  const d20 = all.find(c => c.iso === '2026-08-20');
+  check('grille : 10 août = archive', d10.source === 'past' && d10.tmax === 31);
+  check('grille : 12 août = prévision', d12.source === 'forecast' && d12.tmax === 36);
+  check('grille : 30 août = normales', d30.source === 'normals' && close(d30.tmax, 27));
+  check('grille : jour sans données = none', d20.source === 'none');
+  check('grille : contient le 31 août', all.some(c => c.iso === '2026-08-31' && c.inMonth));
+  const sum = monthSummary(weeks);
+  check('résumé mois : 2 jours comptés', sum.n === 2 && sum.sunny === 2 && sum.rainy === 0);
+}
+
+/* ---- tendances ---- */
+{
+  const days = [];
+  const push = (ym, n, tmax, tmin, p, w) => { for (let i = 1; i <= n; i++) days.push([`${ym}-${String(i).padStart(2, '0')}`, tmax, tmin, p, w]); };
+  push('2026-01', 10, 8, -2, 1, 30);
+  push('2026-04', 10, 18, 8, 4, 20);
+  push('2026-07', 10, 34, 19, 0, 10);
+  const arch = {
+    time: days.map(d => d[0]),
+    temperature_2m_max: days.map(d => d[1]),
+    temperature_2m_min: days.map(d => d[2]),
+    precipitation_sum: days.map(d => d[3]),
+    wind_speed_10m_max: days.map(d => d[4]),
+  };
+  const ts = trendStats(arch);
+  check('tendances : mois le plus chaud', ts.hottestMonth === 'juillet');
+  check('tendances : mois le plus froid', ts.coldestMonth === 'janvier');
+  check('tendances : mois le plus humide', ts.wettestMonth === 'avril');
+  check('tendances : mois le plus venteux', ts.windiestMonth === 'janvier');
+  check('tendances : stats tmax', ts.tmax.max === 34 && close(ts.tmax.mean, 20));
+}
+
+/* ---- heroPhrase ---- */
+{
+  const ph = heroPhrase({ label: 'ciel clair', tmax: 35.6, storm: { n: 2, total: 4, when: 'en soirée' } });
+  check('phrase hero complète', ph.includes('Ciel clair.') && ph.includes('36°') && ph.includes('en soirée') && ph.includes('2/4'));
+  check('phrase hero sans orage', !heroPhrase({ label: 'couvert', tmax: 20, storm: null }).includes('Orage'));
+}
+
 /* ---- bilan ---- */
 console.log(`\n${passed} tests OK, ${failed} échec(s)`);
 if (failed > 0) process.exit(1);
