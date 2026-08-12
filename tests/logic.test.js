@@ -51,6 +51,20 @@ check('rainCategory 0.3mm -> dry', rainCategory(61, 0.3) === 'dry');
 check('poids J0/J1 = court terme', weightsForDay(0) === W_SHORT && weightsForDay(1) === W_SHORT);
 check('poids J2+ = ECMWF prioritaire', weightsForDay(2) === W_MID && W_MID.ecmwf_ifs025 > W_MID.icon_seamless);
 
+/* ---- modelContext ---- */
+{
+  const girona = modelContext(41.98, 2.82);
+  check('contexte Gérone = zone AROME', girona.inAROME === true && girona.note === null);
+  check('contexte Gérone : poids AROME intact', girona.wShort.meteofrance_seamless === 1.6);
+  check('contexte Gérone : label AROME', girona.labels.meteofrance_seamless.includes('AROME'));
+  const tokyo = modelContext(35.68, 139.69);
+  check('contexte Tokyo : relabel ARPEGE', tokyo.labels.meteofrance_seamless.includes('ARPEGE'));
+  check('contexte Tokyo : MF déclassé, ECMWF en tête', tokyo.wShort.meteofrance_seamless === 0.9 && tokyo.wShort.ecmwf_ifs025 > tokyo.wShort.icon_seamless);
+  check('contexte Tokyo : note affichée', typeof tokyo.note === 'string' && tokyo.note.length > 0);
+  check('contexte Tokyo : ICON global déclassé', tokyo.wShort.icon_seamless === 1.0);
+  check('weightsForDay respecte le contexte', weightsForDay(0, tokyo) === tokyo.wShort && weightsForDay(3, tokyo) === tokyo.wMid);
+}
+
 /* ---- consensusPoint ---- */
 const pm = {
   meteofrance_seamless: { t: 20, precip: 0, prob: null, code: 1, wind: 10 },
@@ -65,6 +79,7 @@ const cp = consensusPoint(pm, W_SHORT);
   check('consensus bande', cp.tBand.min === 20 && cp.tBand.max === 30);
   check('consensus prob ignore MF null', close(cp.prob, (10 * 1.3 + 20 * 1.2 + 80 * 0.9) / (1.3 + 1.2 + 0.9)));
   check('consensus orage listé', cp.stormModels.length === 1 && cp.stormModels[0] === 'gfs_seamless');
+  check('consensus pBand = éventail pluie', cp.pBand.min === 0 && cp.pBand.max === 8);
   check('consensus icône = majorité sèche', cp.code === 3); // pire code de la catégorie majoritaire (sec)
   check('consensus nModels', cp.nModels === 4);
 }
@@ -140,6 +155,19 @@ function day(tmax, psum, code) { return { tmax, tmin: tmax - 10, psum, probMax: 
 { // aucune donnée
   const r = reliability({}, W_MID);
   check('fiabilité sans données', r.level === 'bad');
+}
+{ // 3 modèles unanimes et serrés -> accord possible (mais exigeant)
+  const r = reliability({
+    icon_seamless: day(28, 0, 1), ecmwf_ifs025: day(28.5, 0, 1), gfs_seamless: day(29, 0, 0),
+  }, W_MID);
+  check('fiabilité 3 modèles unanimes = accord', r.level === 'good');
+  check('fiabilité 3 modèles : compte affiché', r.detail.includes('3 modèles'));
+}
+{ // 3 modèles dont 1 en désaccord -> jamais « accord »
+  const r = reliability({
+    icon_seamless: day(28, 0, 1), ecmwf_ifs025: day(28.5, 0, 1), gfs_seamless: day(29, 3, 61),
+  }, W_MID);
+  check('fiabilité 3 modèles non unanimes = divergent', r.level === 'warn');
 }
 
 /* ---- extractHourly / extractDaily ---- */
