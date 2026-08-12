@@ -13,7 +13,7 @@ const state = {
   data: null,      // {fc, env, ens, aq, fetchedAt}
   archive: null,   // {hist, normals, fetchedAt}
   errors: {},
-  view: { hourlyVar: 'temperature', weekMode: 'day', calYM: null, trendsVar: 'temperature' },
+  view: { hourlyVar: 'temperature', selDay: null, feels: false, weekMode: 'day', calYM: null, trendsVar: 'temperature' },
 };
 
 let CTX = null; // modelContext du lieu courant
@@ -97,16 +97,17 @@ function purgeStorage() {
       if (!k || !k.startsWith('meteo:')) continue;
       const m = k.match(/^meteo:(data|hist|norm):(v\d+):(.+)$/);
       if (!m) { if (/^meteo:(data|hist|norm):/.test(k)) doomed.push(k); continue; } // clés v1 sans version
-      if (m[2] !== 'v2' || !keep.has(m[3])) doomed.push(k);
+      if (m[2] !== CACHE_VER[m[1]] || !keep.has(m[3])) doomed.push(k);
     }
     doomed.forEach(k => localStorage.removeItem(k));
   } catch { /* stockage indisponible */ }
 }
 function llKey(p) { return `${p.lat.toFixed(3)},${p.lon.toFixed(3)}`; }
-// v2 : à incrémenter à chaque changement de forme des données en cache
-function cacheKey(p) { return `meteo:data:v2:${llKey(p)}`; }
-function histKey(p) { return `meteo:hist:v2:${llKey(p)}`; }
-function normKey(p) { return `meteo:norm:v2:${llKey(p)}`; }
+// version par type : à incrémenter à chaque changement de forme des données en cache
+const CACHE_VER = { data: 'v3' /* past_days=1 */, hist: 'v2', norm: 'v2' };
+function cacheKey(p) { return `meteo:data:${CACHE_VER.data}:${llKey(p)}`; }
+function histKey(p) { return `meteo:hist:${CACHE_VER.hist}:${llKey(p)}`; }
+function normKey(p) { return `meteo:norm:${CACHE_VER.norm}:${llKey(p)}`; }
 function pushRecent(p) {
   const sameSpot = r => r.lat.toFixed(3) === p.lat.toFixed(3) && r.lon.toFixed(3) === p.lon.toFixed(3);
   const samePos = r => p.name === 'Ma position' && r.name === 'Ma position';
@@ -124,17 +125,18 @@ const ENV_HOURLY = 'apparent_temperature,relative_humidity_2m,dew_point_2m,press
 function urls(p) {
   const ll = `latitude=${p.lat}&longitude=${p.lon}`;
   return {
+    // past_days=1 partout : la carte « Hier » de la barre de jours (analyse des modèles)
     fc: `https://api.open-meteo.com/v1/forecast?${ll}&hourly=${HOURLY_VARS}&daily=${DAILY_VARS}`
-      + `&models=${MODELS.join(',')}&forecast_days=16&timezone=auto`,
+      + `&models=${MODELS.join(',')}&forecast_days=16&past_days=1&timezone=auto`,
     env: `https://api.open-meteo.com/v1/forecast?${ll}`
       + `&current=temperature_2m,apparent_temperature,relative_humidity_2m,dew_point_2m,pressure_msl,cloud_cover,visibility,uv_index,wind_speed_10m,wind_direction_10m,wind_gusts_10m,weather_code,precipitation`
-      + `&hourly=${ENV_HOURLY}&daily=sunrise,sunset,uv_index_max&forecast_days=16&timezone=auto`,
+      + `&hourly=${ENV_HOURLY}&daily=sunrise,sunset,uv_index_max&forecast_days=16&past_days=1&timezone=auto`,
     ens: `https://ensemble-api.open-meteo.com/v1/ensemble?${ll}&daily=temperature_2m_max,temperature_2m_min,precipitation_sum`
       + `&models=ecmwf_ifs025&forecast_days=16&timezone=auto`,
     aq: `https://air-quality-api.open-meteo.com/v1/air-quality?${ll}`
       + `&current=european_aqi,pm10,pm2_5,ozone,nitrogen_dioxide`
       + `&hourly=european_aqi,alder_pollen,birch_pollen,grass_pollen,mugwort_pollen,olive_pollen,ragweed_pollen`
-      + `&forecast_days=3&timezone=auto`, // 3 j : la fenêtre 48 h peut mordre sur J+2 le soir
+      + `&forecast_days=3&past_days=1&timezone=auto`,
   };
 }
 function archiveUrls(p, todayIso) {
@@ -176,6 +178,7 @@ async function loadPlace(place, { force = false } = {}) {
     state.data = null;
     state.archive = null;
     state.errors = {};
+    state.view.selDay = null;
     renderAll();
   }
   lsSet('meteo:last-place', place);
@@ -328,9 +331,9 @@ function renderSignals() {
   const box = $('#signals');
   box.replaceChildren();
   if (!state.data || !state.data.fc) return;
-  const d0 = computeDayConsensus(0);
-  const pts = hourlyWindow().points;
   const now = nowIsoLocal();
+  const d0 = computeDayConsensus(now.slice(0, 10));
+  const pts = hourlyWindow().points;
   // pluie 24 h et orage 48 h depuis le consensus horaire
   let rain24 = null;
   const p24 = pts.slice(0, 24).map(p => p.precip).filter(isNum);
@@ -356,12 +359,21 @@ function renderSignals() {
 
 /* ---------- consensus quotidien (partagé strip / semaine / calendrier / signaux) ---------- */
 
-function computeDayConsensus(d) {
+function addDaysIso(iso, n) {
+  const d = new Date(iso + 'T12:00:00Z');
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+function computeDayConsensus(iso) {
   const fc = state.data && state.data.fc;
   if (!fc) return null;
   const daily = extractDaily(fc.daily);
-  if (d >= daily.times.length) return null;
-  const weights = weightsForDay(d, CTX);
+  const d = daily.times.indexOf(iso);
+  if (d < 0) return null;
+  const todayIso = nowIsoLocal().slice(0, 10);
+  const dayDiff = Math.max(0, Math.round((Date.parse(iso) - Date.parse(todayIso)) / 86400000));
+  const weights = weightsForDay(dayDiff, CTX);
   const perModelDaily = {};
   for (const m of MODELS) {
     const s = daily.perModel[m];
@@ -399,7 +411,7 @@ function renderHero() {
   const cur = env && env.current;
   if (!cur) { box.append(el('span', { class: 'muted', text: 'Conditions actuelles indisponibles.' })); return; }
   const info = wmoInfo(cur.weather_code);
-  const d0 = computeDayConsensus(0);
+  const d0 = computeDayConsensus(nowIsoLocal().slice(0, 10));
   const pts = hourlyWindow().points;
   const storm = pickStorm(pts, 24); // même sélection que le bandeau signaux (cohérence)
   const aqCur = state.data.aq && state.data.aq.current;
@@ -433,28 +445,39 @@ function renderHero() {
 
 /* ---------- barre de jours ---------- */
 
+function selectDay(iso) {
+  state.view.selDay = iso;
+  renderDayStrip();
+  renderHourly();
+}
+
 function renderDayStrip() {
   const strip = $('#daystrip');
   strip.replaceChildren();
   if (!state.data || !state.data.fc) return;
   const todayIso = nowIsoLocal().slice(0, 10);
-  for (let d = 0; d < 7; d++) {
-    const c = computeDayConsensus(d);
+  if (!state.view.selDay) state.view.selDay = todayIso;
+  const sel = state.view.selDay;
+  const isos = state.data.fc.daily.time.filter(iso => iso >= addDaysIso(todayIso, -1) && iso <= addDaysIso(todayIso, 6));
+  for (const iso of isos) {
+    const c = computeDayConsensus(iso);
     if (!c) continue;
     const info = wmoInfo(c.code);
+    const dn = iso < todayIso ? 'Hier' : iso === todayIso ? 'Aujourd’hui' : dayName(iso, { weekday: 'short', day: 'numeric' });
     const card = el('button', {
-      class: `dcard${c.iso === todayIso ? ' today' : ''}`, type: 'button',
-      'aria-label': `${dayName(c.iso)} : ${info.label}, ${fmt(c.tmax, 0, '°')} / ${fmt(c.tmin, 0, '°')}, accord ${c.rel.label}`,
-      onclick: () => flashWeekCard(d),
+      class: `dcard${iso === todayIso ? ' today' : ''}${iso < todayIso ? ' past' : ''}${iso === sel ? ' sel' : ''}`,
+      type: 'button', 'aria-pressed': String(iso === sel),
+      'aria-label': `${dayName(iso)} : ${info.label}, ${fmt(c.tmax, 0, '°')} / ${fmt(c.tmin, 0, '°')}, accord ${c.rel.label}`,
+      onclick: () => selectDay(iso),
     },
-      el('div', { class: 'dn', text: d === 0 ? 'auj.' : dayName(c.iso, { weekday: 'short', day: 'numeric' }) }),
+      el('div', { class: 'dn', text: dn }),
       el('div', { class: 'ic', text: info.emoji, title: info.label }),
       el('div', { class: 'tt' }, `${fmt(c.tmax, 0, '°')} `, el('small', { text: fmt(c.tmin, 0, '°') })),
       el('div', {}, el('span', { class: `rel ${c.rel.level}`, title: `modèles : ${c.rel.label}` })),
     );
     strip.append(card);
   }
-  // J+7 -> J+14 : ensemble uniquement (honnête)
+  // J+7 -> J+14 : ensemble (médiane + % de scénarios), sélectionnable avec avertissement
   const ens = state.data.ens && state.data.ens.daily;
   if (!ens) return;
   const tmax = extractEnsemble(ens, 'temperature_2m_max');
@@ -463,26 +486,20 @@ function renderDayStrip() {
     const t = ensembleStats(tmax.byDay[i]);
     const pw = wetFraction(prec.byDay[i]);
     if (!t && pw === null) continue;
+    const iso = tmax.times[i];
     const card = el('button', {
-      class: 'dcard ens', type: 'button',
-      'aria-label': `${dayName(tmax.times[i])} : ensemble, médiane ${t ? Math.round(t.median) + '°' : '?'}, ${pw !== null ? Math.round(pw * 100) + ' % de scénarios pluvieux' : ''}`,
-      onclick: () => { $('#trend-section').scrollIntoView({ behavior: 'smooth' }); },
+      class: `dcard ens${iso === sel ? ' sel' : ''}`, type: 'button', 'aria-pressed': String(iso === sel),
+      'aria-label': `${dayName(iso)} : ensemble, médiane ${t ? Math.round(t.median) + '°' : '?'}, ${pw !== null ? Math.round(pw * 100) + ' % de scénarios pluvieux' : ''}`,
+      onclick: () => selectDay(iso),
       title: 'Horizon ensemble : médiane des 51 scénarios, pas une prévision précise',
     },
-      el('div', { class: 'dn', text: dayName(tmax.times[i], { weekday: 'short', day: 'numeric' }) }),
+      el('div', { class: 'dn', text: dayName(iso, { weekday: 'short', day: 'numeric' }) }),
       el('div', { class: 'ic', text: t ? `${Math.round(t.median)}°` : '–' }),
       el('div', { class: 'pw', text: pw !== null ? `💧 ${Math.round(pw * 100)} %` : '' }),
       el('div', { class: 'muted', style: 'font-size:.62rem', text: 'ensemble' }),
     );
     strip.append(card);
   }
-}
-function flashWeekCard(d) {
-  const card = document.getElementById(`day-card-${d}`);
-  if (!card) return;
-  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  card.classList.add('flash');
-  setTimeout(() => card.classList.remove('flash'), 1800);
 }
 
 /* ---------- 48 h : fenêtre + variables ---------- */
@@ -509,6 +526,25 @@ function hourlyWindow() {
   return { points, curTime };
 }
 
+/** Fenêtre d'une journée sélectionnée (00 h -> 23 h), pondérée selon son horizon. */
+function dayWindow(dayIso, dayDiff) {
+  const fc = state.data && state.data.fc;
+  if (!fc || !fc.hourly) return { points: [], curTime: nowIsoLocal() };
+  const { times, perModel } = extractHourly(fc.hourly);
+  const weights = weightsForDay(Math.max(0, dayDiff || 0), CTX);
+  const points = [];
+  for (let i = 0; i < times.length; i++) {
+    if (times[i].slice(0, 10) !== dayIso) continue;
+    const pm = {};
+    for (const m of MODELS) {
+      if (!perModel[m]) continue;
+      pm[m] = { t: perModel[m].t[i], precip: perModel[m].precip[i], prob: perModel[m].prob[i], code: perModel[m].code[i], wind: perModel[m].wind[i] };
+    }
+    points.push({ time: times[i], ...consensusPoint(pm, weights) });
+  }
+  return { points, curTime: nowIsoLocal() };
+}
+
 /** Aligne une série horaire de l'appel env (ou aq) sur les timestamps des points. */
 function alignSeries(hourlyBlock, varName, points) {
   if (!hourlyBlock || !hourlyBlock[varName]) return points.map(() => null);
@@ -517,14 +553,14 @@ function alignSeries(hourlyBlock, varName, points) {
 }
 
 const HOURLY_VARS_UI = [
-  { key: 'temperature', label: 'Température', unit: '°', kind: 'line', color: 'var(--c-temp-bright)', decimals: 1 },
-  { key: 'precip', label: 'Précipitations', unit: ' mm', kind: 'bars', color: 'var(--c-precip)', decimals: 1 },
-  { key: 'wind', label: 'Vent', unit: ' km/h', kind: 'line', color: 'var(--c-temp-bright)', decimals: 0 },
-  { key: 'humidity', label: 'Humidité', unit: ' %', kind: 'line', color: 'var(--c-precip-soft)', decimals: 0, max: 100 },
-  { key: 'pressure', label: 'Pression', unit: ' hPa', kind: 'line', color: 'var(--c-temp-bright)', decimals: 0 },
-  { key: 'uv', label: 'UV', unit: '', kind: 'line', color: 'var(--c-temp-bright)', decimals: 1 },
-  { key: 'cloud', label: 'Nuages', unit: ' %', kind: 'line', color: 'var(--c-precip-soft)', decimals: 0, max: 100 },
-  { key: 'aqi', label: 'Air (EAQI)', unit: '', kind: 'line', color: 'var(--c-precip-soft)', decimals: 0 },
+  { key: 'temperature', label: 'Vue d’ensemble', short: 'température', unit: '°', kind: 'line', color: 'var(--c-temp-bright)', decimals: 1 },
+  { key: 'precip', label: 'Précipitations', short: 'pluie', unit: ' mm', kind: 'bars', color: 'var(--c-precip)', decimals: 1 },
+  { key: 'wind', label: 'Vent', short: 'vent', unit: ' km/h', kind: 'line', color: 'var(--c-temp-bright)', decimals: 0 },
+  { key: 'aqi', label: 'Qualité de l’air', short: 'EAQI', unit: '', kind: 'line', color: 'var(--c-precip-soft)', decimals: 0 },
+  { key: 'humidity', label: 'Humidité', short: 'humidité', unit: ' %', kind: 'line', color: 'var(--c-precip-soft)', decimals: 0, max: 100 },
+  { key: 'cloud', label: 'Couverture nuageuse', short: 'nuages', unit: ' %', kind: 'line', color: 'var(--c-precip-soft)', decimals: 0, max: 100 },
+  { key: 'pressure', label: 'Pression', short: 'pression', unit: ' hPa', kind: 'line', color: 'var(--c-temp-bright)', decimals: 0 },
+  { key: 'uv', label: 'UV', short: 'UV', unit: '', kind: 'line', color: 'var(--c-temp-bright)', decimals: 1 },
 ];
 
 function hourlySeries(key, points) {
@@ -568,19 +604,40 @@ function renderHourly() {
     body.append(el('p', { class: 'err-card', text: 'Prévisions indisponibles pour ce lieu.' }));
     return;
   }
-  const { points, curTime } = hourlyWindow();
-  if (!points.length) { body.append(el('p', { class: 'err-card', text: 'Pas de données horaires.' })); return; }
+  const todayIso = nowIsoLocal().slice(0, 10);
+  if (!state.view.selDay) state.view.selDay = todayIso;
+  const selDay = state.view.selDay;
+  const dayDiff = Math.round((Date.parse(selDay) - Date.parse(todayIso)) / 86400000);
+  const { points, curTime } = dayWindow(selDay, dayDiff);
+  if (!points.length) { body.append(el('p', { class: 'err-card', text: 'Pas de données horaires pour cette journée.' })); return; }
   const vd = HOURLY_VARS_UI.find(v => v.key === state.view.hourlyVar) || HOURLY_VARS_UI[0];
-  const serie = hourlySeries(vd.key, points);
+  const feelsOn = state.view.feels && vd.key === 'temperature';
+  let serie = hourlySeries(vd.key, points);
+  if (feelsOn) serie = { values: alignSeries(state.data.env && state.data.env.hourly, 'apparent_temperature', points) };
   if (!serie.values.some(isNum)) {
-    body.append(el('p', { class: 'err-card', text: `« ${vd.label} » indisponible pour ce lieu.` }));
+    body.append(el('p', { class: 'err-card', text: `« ${vd.label} » indisponible pour cette journée.` }));
     return;
   }
 
-  const HW = 30, PADL = 40, PADR = 12;
+  // en-tête : jour sélectionné + toggle ressenti (vue température uniquement)
+  const dayTitle = dayDiff === 0 ? 'aujourd’hui' : dayDiff === -1 ? 'hier'
+    : dayName(selDay, { weekday: 'long', day: 'numeric', month: 'long' });
+  const head = el('div', { class: 'ov-head' },
+    el('h3', { text: `${vd.key === 'temperature' ? 'Vue d’ensemble' : vd.label} · ${dayTitle}` }));
+  if (vd.key === 'temperature') {
+    const cb = el('input', { type: 'checkbox' });
+    cb.checked = state.view.feels;
+    cb.addEventListener('change', () => { state.view.feels = cb.checked; renderHourly(); });
+    head.append(el('label', { class: 'toggle' }, cb, 'Ressenti'));
+  }
+  body.append(head);
+  if (dayDiff >= 7) body.append(el('p', { class: 'ov-warn', text: `⚠ J+${dayDiff} : à cet horizon, l’heure par heure n’est pas fiable - fiez-vous à la section « Tendance » (ensemble).` }));
+  if (dayDiff === -1) body.append(el('p', { class: 'ov-warn', text: 'Hier : reconstruction des modèles, pas un relevé de station.' }));
+
+  const HW = 34, PADL = 40, PADR = 12;
   const W = PADL + points.length * HW + PADR;
-  const ICONS_H = 44, PLOT_H = 170, XAXIS_H = 40;
-  const H = ICONS_H + PLOT_H + XAXIS_H;
+  const ICONS_H = 44, PLOT_H = 170, XAXIS_H = 40, PROB_H = 30;
+  const H = ICONS_H + PLOT_H + XAXIS_H + PROB_H;
   const x = i => PADL + i * HW + HW / 2;
 
   // échelle Y
@@ -609,10 +666,10 @@ function renderHourly() {
     svg.append(svgEl('text', { x: PADL - 8, y: yV(v) + 3, 'text-anchor': 'end', 'font-size': 10, fill: 'var(--muted)', text: `${Math.round(v)}${vd.unit.trim() === '°' ? '°' : ''}` }));
   }
 
-  // rangée d'icônes (consensus) toutes les 3 h
+  // rangée d'icônes (consensus) toutes les 2 h
   points.forEach((p, i) => {
     const h = parseInt(p.time.slice(11, 13), 10);
-    if (h % 3 !== 0) return;
+    if (h % 2 !== 0) return;
     svg.append(svgEl('text', { x: x(i), y: 18, 'text-anchor': 'middle', 'font-size': 13, text: wmoInfo(p.code).emoji }));
     if (isNum(p.t)) svg.append(svgEl('text', { x: x(i), y: 34, 'text-anchor': 'middle', 'font-size': 10, fill: 'var(--ink-2)', text: `${Math.round(p.t)}°` }));
   });
@@ -631,7 +688,7 @@ function renderHourly() {
       }
     });
   } else {
-    if (vd.key === 'temperature') {
+    if (vd.key === 'temperature' && !feelsOn) {
       const withBand = points.map((p, i) => ({ i, b: p.tBand })).filter(o => o.b);
       if (withBand.length > 1) {
         const d = 'M' + withBand.map(o => `${x(o.i)},${yV(o.b.max)}`).join(' L')
@@ -697,6 +754,21 @@ function renderHourly() {
   }
   svg.append(gX);
 
+  // bandeau probabilité de pluie (segments de 3 h, style MSN)
+  const gProb = svgEl('g', { transform: `translate(0,${ICONS_H + PLOT_H + XAXIS_H})` });
+  for (let s = 0; s < points.length; s += 3) {
+    const seg = points.slice(s, s + 3);
+    const probs = seg.map(p => p.prob).filter(isNum);
+    if (!probs.length) continue;
+    const pmax = Math.max(...probs);
+    const x0 = x(s) - HW / 2 + 2;
+    const x1 = x(Math.min(points.length - 1, s + 2)) + HW / 2 - 2;
+    const strong = pmax >= 30;
+    gProb.append(svgEl('rect', { x: x0, y: 2, width: Math.max(8, x1 - x0), height: 20, rx: 10, fill: strong ? 'var(--c-precip)' : 'var(--surface-3)' }));
+    gProb.append(svgEl('text', { x: (x0 + x1) / 2, y: 16, 'text-anchor': 'middle', 'font-size': 10, fill: strong ? '#fff' : 'var(--muted)', text: `💧 ${Math.round(pmax)} %` }));
+  }
+  svg.append(gProb);
+
   // repère maintenant
   const nowIdx = points.findIndex(p => p.time.slice(0, 13) === curTime.slice(0, 13));
   if (nowIdx >= 0) {
@@ -721,8 +793,8 @@ function renderHourly() {
     cross.setAttribute('x1', x(i)); cross.setAttribute('x2', x(i)); cross.setAttribute('opacity', '0.5');
     const rows = [el('div', { class: 'tt-title', text: `${dayName(p.time.slice(0, 10))} ${p.time.slice(11, 16)}` })];
     const v = serie.values[i];
-    rows.push(ttRow(vd.label.toLowerCase(), fmt(v, vd.decimals, vd.unit), vd.color));
-    if (vd.key === 'temperature' && p.tBand) rows.push(ttRow('écart modèles', `${fmt(p.tBand.min, 1)}° à ${fmt(p.tBand.max, 1)}°`, null));
+    rows.push(ttRow(feelsOn ? 'ressenti' : vd.short, fmt(v, vd.decimals, vd.unit), vd.color));
+    if (vd.key === 'temperature' && !feelsOn && p.tBand) rows.push(ttRow('écart modèles', `${fmt(p.tBand.min, 1)}° à ${fmt(p.tBand.max, 1)}°`, null));
     if (vd.key === 'wind' && serie.gusts && isNum(serie.gusts[i])) rows.push(ttRow('rafales', fmt(serie.gusts[i], 0, ' km/h'), null));
     if (vd.key !== 'precip' && isNum(p.precip) && p.precip > 0.05) rows.push(ttRow('pluie', fmt(p.precip, 1, ' mm'), 'var(--c-precip)'));
     if (vd.key === 'precip') {
@@ -762,7 +834,9 @@ function renderHourly() {
   wrap.append(scroll, tip);
 
   const legend = el('div', { class: 'legend' });
-  if (vd.key === 'temperature') {
+  if (vd.key === 'temperature' && feelsOn) {
+    legend.append(el('span', { class: 'key' }, el('i', { class: 'line' }), 'ressenti (meilleur modèle)'));
+  } else if (vd.key === 'temperature') {
     legend.append(
       el('span', { class: 'key' }, el('i', { class: 'line' }), 'température (consensus)'),
       el('span', { class: 'key' }, el('i', { class: 'band' }), 'écart entre modèles'),
@@ -1100,11 +1174,12 @@ function renderWeek() {
     return;
   }
   const hourly = extractHourly(state.data.fc.hourly);
-  const nDays = Math.min(7, extractDaily(state.data.fc.daily).times.length);
+  const todayIso = nowIsoLocal().slice(0, 10);
+  const isos = state.data.fc.daily.time.filter(iso => iso >= todayIso).slice(0, 7);
 
-  for (let d = 0; d < nDays; d++) {
-    const c = computeDayConsensus(d);
-    if (!c) continue;
+  isos.forEach((iso, d) => {
+    const c = computeDayConsensus(iso);
+    if (!c) return;
     const info = wmoInfo(c.code);
     const showRange = c.psRange && c.psRange.max - c.psRange.min >= 4;
     const card = el('div', { class: 'day-card', id: `day-card-${d}` });
@@ -1124,7 +1199,7 @@ function renderWeek() {
     }
     card.append(modelDetails(c.perModelDaily, c.rel));
     body.append(card);
-  }
+  });
 }
 
 function relBadge(rel) {
@@ -1414,9 +1489,10 @@ function renderCalendar() {
   }
   const fcByDate = new Map();
   if (state.data && state.data.fc) {
-    const n = extractDaily(state.data.fc.daily).times.length;
-    for (let d = 0; d < n; d++) {
-      const c = computeDayConsensus(d);
+    // seul aujourd'hui et le futur viennent de la prévision ; hier (past_days) reste à l'archive
+    for (const iso of state.data.fc.daily.time) {
+      if (iso < todayIso) continue;
+      const c = computeDayConsensus(iso);
       if (c && (isNum(c.tmax) || isNum(c.psum))) fcByDate.set(c.iso, { tmax: c.tmax, tmin: c.tmin, psum: c.psum, code: c.code });
     }
   }
@@ -1535,10 +1611,10 @@ function renderTrends12() {
   const todayIso = nowIsoLocal().slice(0, 10);
   const fcDays = [];
   if (state.data && state.data.fc) {
-    const n = extractDaily(state.data.fc.daily).times.length;
-    for (let d = 0; d < n; d++) {
-      const c = computeDayConsensus(d);
-      if (c && c.iso > todayIso) fcDays.push({ iso: c.iso, tmax: c.tmax, tmin: c.tmin, p: c.psum, w: c.wind, src: 'fc' });
+    for (const iso of state.data.fc.daily.time) {
+      if (iso <= todayIso) continue;
+      const c = computeDayConsensus(iso);
+      if (c) fcDays.push({ iso: c.iso, tmax: c.tmax, tmin: c.tmin, p: c.psum, w: c.wind, src: 'fc' });
     }
   }
   const days = histDays.concat(fcDays);
